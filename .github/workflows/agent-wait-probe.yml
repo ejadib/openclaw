@@ -1,4 +1,4 @@
-name: PR 145117 agent.wait probe
+name: PR 145117 agent.wait regression test
 "on":
   push:
     branches: [ci/pr-145117-agent-wait-probe]
@@ -12,14 +12,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - case: main
-            sha: 404f85b786508db8f90ec4dc8b104f97fc93994d
-            ref: 404f85b786508db8f90ec4dc8b104f97fc93994d
           - case: pr-head
             sha: 15176d2cc4e78a433c96ad029fe1b5df923da1f3
             ref: refs/pull/145117/head
     steps:
-      - name: Run public handler probe in credential-free containers
+      - name: Run the test-only patch in credential-free containers
         shell: bash
         env:
           CASE: ${{ matrix.case }}
@@ -34,7 +31,7 @@ jobs:
           unset GH_TOKEN GITHUB_TOKEN
           git -C "$scratch/harness" init -q
           git -C "$scratch/harness" fetch --quiet --depth=1 --no-tags https://github.com/ejadib/openclaw.git "$GITHUB_SHA"
-          git -C "$scratch/harness" show FETCH_HEAD:probe.mjs > "$scratch/harness/probe.mjs"
+          git -C "$scratch/harness" show FETCH_HEAD:regression.patch > "$scratch/harness/regression.patch"
           docker pull "$NODE_IMAGE"
           options=(--rm --interactive --user "$(id -u):$(id -g)" --cap-drop=ALL
             --security-opt=no-new-privileges --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777
@@ -55,14 +52,19 @@ jobs:
           corepack pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
           INSTALL
           docker run "${options[@]}" --network=none -e CASE -e SOURCE_SHA \
-            --mount "type=bind,src=$scratch/harness/probe.mjs,dst=/probe.mjs,readonly" \
+            -e NO_COLOR=1 --mount "type=bind,src=$scratch/harness/regression.patch,dst=/regression.patch,readonly" \
             "$NODE_IMAGE" bash -se <<'PROBE' | tee "$scratch/probe.log"
           cd /work/source
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
-          if test -f scripts/prepare-protocol-validators.mjs; then
-            node scripts/prepare-protocol-validators.mjs
-          fi
-          node --import tsx --input-type=module < /probe.mjs
+          git apply --check /regression.patch
+          git apply /regression.patch
+          git diff --check
+          file=src/gateway/agent-turn/agent-wait-dedupe.test.ts
+          test "$(git diff --name-only)" = "$file"
+          corepack pnpm exec oxfmt --check "$file"
+          node scripts/run-vitest.mjs --config test/vitest/vitest.gateway-core.config.ts "$file" --maxWorkers=1 --reporter=verbose -t 'keeps the settled missing-answer error after a generic RPC completion'
           PROBE
-          grep -Fx "PROBE_VERIFIED $CASE $SOURCE_SHA" "$scratch/probe.log"
+          grep -E "Tests[[:space:]]+1 passed" "$scratch/probe.log"
+          grep -F "keeps the settled missing-answer error after a generic RPC completion" "$scratch/probe.log"
+          printf 'VITEST_VERIFIED %s\n' "$SOURCE_SHA"
           printf '::%s::\n' "$marker"

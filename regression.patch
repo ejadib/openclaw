@@ -1,0 +1,54 @@
+diff --git a/src/gateway/agent-turn/agent-wait-dedupe.test.ts b/src/gateway/agent-turn/agent-wait-dedupe.test.ts
+index 12b6555ab..b3968bf1d 100644
+--- a/src/gateway/agent-turn/agent-wait-dedupe.test.ts
++++ b/src/gateway/agent-turn/agent-wait-dedupe.test.ts
+@@ -62,6 +62,49 @@ function terminalReceipt(runId: string) {
+   };
+ }
+ 
++it("keeps the settled missing-answer error after a generic RPC completion", async () => {
++  vi.useFakeTimers();
++  const runId = "run-settled-missing-answer-before-rpc-completion";
++  const key = `agent:${runId}`;
++  const dedupe = new Map<string, DedupeEntry>();
++  const startedAt = Date.now();
++  const endedAt = startedAt + 100;
++  const error =
++    "No answer was returned. Note: some tool actions may have already been executed — please verify before retrying.";
++  setGatewayDedupeEntry({
++    dedupe,
++    key,
++    entry: { ts: startedAt, ok: true, payload: { runId, status: "accepted" } },
++  });
++  vi.setSystemTime(endedAt);
++  emitAgentEvent({
++    runId,
++    stream: "lifecycle",
++    data: { phase: "error", status: "error", executionSettled: true, startedAt, endedAt, error },
++  });
++
++  const first = waitThroughGateway({ runId, timeoutMs: 0 });
++  await first.promise;
++  expect(first.respond).toHaveBeenCalledExactlyOnceWith(
++    true,
++    expect.objectContaining({ runId, status: "error", startedAt, endedAt, error }),
++  );
++  expect(first.respond.mock.calls[0]?.[1]?.terminalReply).toBeUndefined();
++  expect(first.respond.mock.calls[0]?.[1]?.payloads).toBeUndefined();
++
++  vi.setSystemTime(endedAt + 100);
++  setGatewayDedupeEntry({
++    dedupe,
++    key,
++    entry: { ts: Date.now(), ok: false, payload: { summary: "failed" } },
++  });
++  expect(dedupe.get(key)?.payload).toEqual({ summary: "failed" });
++
++  const after = waitThroughGateway({ runId, timeoutMs: 0 });
++  await after.promise;
++  expect(after.respond.mock.calls).toEqual(first.respond.mock.calls);
++});
++
+ afterEach(() => {
+   vi.useRealTimers();
+ });
