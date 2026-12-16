@@ -36,11 +36,13 @@ jobs:
           git -C "$scratch/harness" fetch --quiet --depth=1 --no-tags https://github.com/ejadib/openclaw.git "$GITHUB_SHA"
           git -C "$scratch/harness" show FETCH_HEAD:probe.mjs > "$scratch/harness/probe.mjs"
           docker pull "$NODE_IMAGE"
-          options=(--rm --user "$(id -u):$(id -g)" --cap-drop=ALL
+          options=(--rm --interactive --user "$(id -u):$(id -g)" --cap-drop=ALL
             --security-opt=no-new-privileges --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777
             --mount "type=bind,src=$scratch/work,dst=/work"
             -e HOME=/work/home -e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 -e CI=1
             -e OPENCLAW_STATE_DIR=/work/home/state -e OPENCLAW_CONFIG_PATH=/work/home/state/openclaw.json)
+          marker=$(cat /proc/sys/kernel/random/uuid)
+          printf '::stop-commands::%s\n' "$marker"
           docker run "${options[@]}" -e SOURCE_SHA -e SOURCE_REF "$NODE_IMAGE" bash -se <<'INSTALL'
           mkdir -p "$HOME" /work/source
           cd /work/source
@@ -54,7 +56,7 @@ jobs:
           INSTALL
           docker run "${options[@]}" --network=none -e CASE -e SOURCE_SHA \
             --mount "type=bind,src=$scratch/harness/probe.mjs,dst=/probe.mjs,readonly" \
-            "$NODE_IMAGE" bash -se <<'PROBE'
+            "$NODE_IMAGE" bash -se <<'PROBE' | tee "$scratch/probe.log"
           cd /work/source
           test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
           if test -f scripts/prepare-protocol-validators.mjs; then
@@ -62,3 +64,5 @@ jobs:
           fi
           node --import tsx --input-type=module < /probe.mjs
           PROBE
+          grep -Fx "PROBE_VERIFIED $CASE $SOURCE_SHA" "$scratch/probe.log"
+          printf '::%s::\n' "$marker"

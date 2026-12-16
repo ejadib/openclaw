@@ -77,3 +77,4 @@ try {
 } finally {
   unsubscribe();
 }
+console.log(`PROBE_VERIFIED ${lane} ${process.env.SOURCE_SHA}`);
