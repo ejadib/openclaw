@@ -1,22 +1,23 @@
 diff --git a/src/gateway/server.agent-run-terminal-delivery-restart.e2e.test.ts b/src/gateway/server.agent-run-terminal-delivery-restart.e2e.test.ts
 new file mode 100644
-index 000000000..6594756b2
+index 000000000..4981f9548
 --- /dev/null
 +++ b/src/gateway/server.agent-run-terminal-delivery-restart.e2e.test.ts
-@@ -0,0 +1,263 @@
+@@ -0,0 +1,255 @@
 +import { createServer, type ServerResponse } from "node:http";
 +import { expect, it } from "vitest";
 +import {
 +  writeOpenAiResponsesSse,
 +  writeOpenAiResponsesText,
 +} from "../../test/helpers/openai-responses-sse.js";
++import {
++  createOpenClawTestInstance,
++  type OpenClawTestInstance,
++} from "../../test/helpers/openclaw-test-instance.js";
++import { runQaGatewayFixture } from "../../test/helpers/qa-gateway-cleanup.js";
 +import type { AgentRunTerminalReceipt } from "../agents/agent-run-terminal-receipt.js";
 +import type { OpenClawConfig } from "../config/types.openclaw.js";
-+import { getAgentRunContext, resetAgentRunRegistryForTest } from "../infra/agent-run-registry.js";
-+import { closeOpenClawStateDatabaseForTest } from "../state/openclaw-state-db.js";
-+import { createOpenClawTestState } from "../test-utils/openclaw-test-state.js";
-+import { resetAgentJobStateForTest } from "./agent-turn/agent-job.js";
-+import { disconnectGatewayClient, startGatewayWithClient } from "./test-helpers.e2e.js";
++import { connectGatewayClient, disconnectGatewayClient } from "./test-helpers.e2e.js";
 +import { buildMockOpenAiResponsesProvider } from "./test-openai-responses-model.js";
 +
 +const CHAT_ID = 123456;
@@ -67,25 +68,8 @@ index 000000000..6594756b2
 +
 +it(
 +  "restores confirmed message-tool delivery on the first agent.wait after Gateway restart",
-+  { timeout: 120_000 },
++  { timeout: 240_000 },
 +  async () => {
-+    const token = "synthetic-terminal-delivery-gateway";
-+    const state = await createOpenClawTestState({
-+      label: "terminal-delivery-restart",
-+      env: {
-+        OPENCLAW_GATEWAY_TOKEN: token,
-+        OPENCLAW_TEST_MINIMAL_GATEWAY: "0",
-+        OPENCLAW_DISABLE_BUNDLED_PLUGINS: undefined,
-+        // Skipping channels strips their config from startup, including the outbound token.
-+        OPENCLAW_SKIP_CHANNELS: "0",
-+        OPENCLAW_SKIP_PROVIDERS: "0",
-+        TELEGRAM_BOT_TOKEN: undefined,
-+        OPENCLAW_SKIP_GMAIL_WATCHER: "1",
-+        OPENCLAW_SKIP_CRON: "1",
-+        OPENCLAW_SKIP_CANVAS_HOST: "1",
-+        OPENCLAW_SKIP_BROWSER_CONTROL_SERVER: "1",
-+      },
-+    });
 +    let modelCalls = 0;
 +    const sends: Array<{ chatId: string; text: string }> = [];
 +    const loopback = createServer((request, response) => {
@@ -165,55 +149,62 @@ index 000000000..6594756b2
 +          response.writeHead(404).end();
 +      }
 +    });
-+    let gateway: Awaited<ReturnType<typeof startGatewayWithClient>> | undefined;
-+    const stopGateway = async () => {
-+      if (!gateway) {
-+        return;
-+      }
-+      await disconnectGatewayClient(gateway.client).catch(() => undefined);
-+      await gateway.server.close({ reason: "terminal delivery receipt restart proof" });
-+      gateway = undefined;
-+      resetAgentJobStateForTest();
-+      resetAgentRunRegistryForTest();
-+      closeOpenClawStateDatabaseForTest();
-+    };
-+    try {
-+      await new Promise<void>((resolve, reject) => {
-+        loopback.once("error", reject);
-+        loopback.listen(0, "127.0.0.1", resolve);
-+      });
-+      const address = loopback.address();
-+      if (!address || typeof address === "string") {
-+        throw new Error("Mock provider and Telegram Bot API did not bind");
-+      }
-+      const apiRoot = "http://127.0.0.1:" + address.port;
-+      const provider = buildMockOpenAiResponsesProvider(apiRoot + "/v1", "receipt-restart");
-+      const cfg = {
-+        agents: {
-+          defaults: {
-+            workspace: state.workspaceDir,
-+            skipBootstrap: true,
-+            model: { primary: provider.modelRef },
-+            models: {
-+              [provider.modelRef]: { params: { transport: "sse", openaiWsWarmup: false } },
++    let instance: OpenClawTestInstance | undefined;
++    let client: Awaited<ReturnType<typeof connectGatewayClient>> | undefined;
++    await runQaGatewayFixture(
++      async () => {
++        await new Promise<void>((resolve, reject) => {
++          loopback.once("error", reject);
++          loopback.listen(0, "127.0.0.1", resolve);
++        });
++        const address = loopback.address();
++        if (!address || typeof address === "string") {
++          throw new Error("Mock provider and Telegram Bot API did not bind");
++        }
++        const apiRoot = "http://127.0.0.1:" + address.port;
++        const provider = buildMockOpenAiResponsesProvider(apiRoot + "/v1", "receipt-restart");
++        const cfg = {
++          agents: {
++            defaults: {
++              skipBootstrap: true,
++              heartbeat: { every: "0m" },
++              model: { primary: provider.modelRef },
++              models: {
++                [provider.modelRef]: { params: { transport: "sse", openaiWsWarmup: false } },
++              },
 +            },
 +          },
-+        },
-+        gateway: { auth: { mode: "token", token } },
-+        models: { mode: "replace", providers: { [provider.providerId]: provider.config } },
-+        plugins: { allow: ["telegram"], slots: { memory: "none" } },
-+        channels: {
-+          telegram: { enabled: true, botToken: BOT_TOKEN, apiRoot, allowFrom: [CHAT_ID] },
-+        },
-+        tools: { profile: "messaging" },
-+      } satisfies OpenClawConfig;
-+      const start = () => startGatewayWithClient({ cfg, configPath: state.configPath, token });
-+      gateway = await start();
-+      await gateway.server.startupSettled;
-+      const runId = "terminal-delivery-restart-run";
-+      const accepted = await gateway.client.request<{ runId: string; status: string }>(
-+        "chat.send",
-+        {
++          discovery: { mdns: { mode: "off" } },
++          update: { checkOnStart: false, auto: { enabled: false } },
++          models: { mode: "replace", providers: { [provider.providerId]: provider.config } },
++          plugins: { allow: ["telegram"], slots: { memory: "none" } },
++          channels: {
++            telegram: { enabled: true, botToken: BOT_TOKEN, apiRoot, allowFrom: [CHAT_ID] },
++          },
++          tools: { profile: "messaging" },
++        } satisfies OpenClawConfig;
++        const gateway = await createOpenClawTestInstance({
++          name: "terminal-delivery-restart",
++          config: cfg,
++          stopTimeoutMs: 15_000,
++          env: {
++            OPENCLAW_TEST_MINIMAL_GATEWAY: undefined,
++            OPENCLAW_DISABLE_BUNDLED_PLUGINS: undefined,
++            // Skipping either also strips the outbound channel config.
++            OPENCLAW_SKIP_CHANNELS: undefined,
++            OPENCLAW_SKIP_PROVIDERS: undefined,
++            TELEGRAM_BOT_TOKEN: undefined,
++          },
++        });
++        instance = gateway;
++        const connect = () =>
++          connectGatewayClient({ url: gateway.url, token: gateway.gatewayToken });
++        await gateway.startGateway();
++        const firstProcess = gateway.child;
++        expect(firstProcess).toBeDefined();
++        client = await connect();
++        const runId = "terminal-delivery-restart-run";
++        const accepted = await client.request<{ runId: string; status: string }>("chat.send", {
 +          sessionKey: "agent:main:telegram:direct:" + CHAT_ID,
 +          idempotencyKey: runId,
 +          message: "Send the final reply using the message tool.",
@@ -221,49 +212,50 @@ index 000000000..6594756b2
 +          originatingTo: String(CHAT_ID),
 +          originatingAccountId: "default",
 +          deliver: false,
-+        },
-+      );
-+      expect(accepted).toMatchObject({ runId, status: "started" });
-+      const live = await gateway.client.request<WaitResult>(
-+        "agent.wait",
-+        {
++        });
++        expect(accepted).toMatchObject({ runId, status: "started" });
++        const live = await client.request<WaitResult>(
++          "agent.wait",
++          {
++            runId,
++            timeoutMs: 30_000,
++          },
++          { timeoutMs: 35_000 },
++        );
++        expect(live, gateway.logs()).toMatchObject({
 +          runId,
-+          timeoutMs: 30_000,
-+        },
-+        { timeoutMs: 35_000 },
-+      );
-+      expect(live).toMatchObject({
-+        runId,
-+        status: "ok",
-+        terminalReceipt: { runId, sourceReplyDelivered: true },
-+      });
-+      expect(sends).toEqual([{ chatId: String(CHAT_ID), text: MESSAGE }]);
-+      expect(modelCalls).toBeGreaterThan(0);
-+      const callsBeforeRestart = modelCalls;
++          status: "ok",
++          terminalReceipt: { runId, sourceReplyDelivered: true },
++        });
++        expect(sends).toEqual([{ chatId: String(CHAT_ID), text: MESSAGE }]);
++        expect(modelCalls).toBeGreaterThan(0);
++        const callsBeforeRestart = modelCalls;
 +
-+      await stopGateway();
-+      expect(getAgentRunContext(runId)).toBeUndefined();
-+      gateway = await start();
-+      // Wait before any session RPC or new run can repopulate in-memory state.
-+      const restored = await gateway.client.request<WaitResult>("agent.wait", {
-+        runId,
-+        timeoutMs: 0,
-+      });
-+      expect(restored).toMatchObject({ runId, status: "ok" });
-+      expect(restored.terminalReceipt).toEqual(live.terminalReceipt);
-+      expect(restored.terminalReply).toBeUndefined();
-+      await gateway.server.startupSettled;
-+      await stopGateway();
-+      expect(modelCalls).toBe(callsBeforeRestart);
-+      expect(sends).toEqual([{ chatId: String(CHAT_ID), text: MESSAGE }]);
-+    } finally {
-+      try {
-+        await stopGateway();
-+      } finally {
++        await disconnectGatewayClient(client);
++        client = undefined;
++        await gateway.stopGateway();
++        expect(firstProcess, gateway.logs()).toMatchObject({ exitCode: 0, signalCode: null });
++        await gateway.startGateway();
++        expect(gateway.child).toBeDefined();
++        expect(gateway.child).not.toBe(firstProcess);
++        client = await connect();
++        // The first application RPC on the replacement process must recover the receipt.
++        const restored = await client.request<WaitResult>("agent.wait", { runId, timeoutMs: 0 });
++        expect(restored, gateway.logs()).toMatchObject({ runId, status: "ok" });
++        expect(restored.terminalReceipt).toEqual(live.terminalReceipt);
++        expect(restored.terminalReply).toBeUndefined();
++        await disconnectGatewayClient(client);
++        client = undefined;
++        await gateway.stopGateway();
++        expect(modelCalls).toBe(callsBeforeRestart);
++        expect(sends).toEqual([{ chatId: String(CHAT_ID), text: MESSAGE }]);
++      },
++      () => client && disconnectGatewayClient(client),
++      () => instance?.cleanup(),
++      async () => {
 +        loopback.closeAllConnections();
 +        await new Promise<void>((resolve) => loopback.close(() => resolve()));
-+        await state.cleanup();
-+      }
-+    }
++      },
++    );
 +  },
 +);
