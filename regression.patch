@@ -1,9 +1,9 @@
 diff --git a/src/gateway/server.agent-run-terminal-delivery-restart.e2e.test.ts b/src/gateway/server.agent-run-terminal-delivery-restart.e2e.test.ts
 new file mode 100644
-index 000000000..dc5bae2fa
+index 000000000..6594756b2
 --- /dev/null
 +++ b/src/gateway/server.agent-run-terminal-delivery-restart.e2e.test.ts
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,263 @@
 +import { createServer, type ServerResponse } from "node:http";
 +import { expect, it } from "vitest";
 +import {
@@ -76,8 +76,10 @@ index 000000000..dc5bae2fa
 +        OPENCLAW_GATEWAY_TOKEN: token,
 +        OPENCLAW_TEST_MINIMAL_GATEWAY: "0",
 +        OPENCLAW_DISABLE_BUNDLED_PLUGINS: undefined,
-+        OPENCLAW_SKIP_CHANNELS: "1", // No polling; the outbound message tool still uses Telegram.
-+        OPENCLAW_SKIP_PROVIDERS: "1",
++        // Skipping channels strips their config from startup, including the outbound token.
++        OPENCLAW_SKIP_CHANNELS: "0",
++        OPENCLAW_SKIP_PROVIDERS: "0",
++        TELEGRAM_BOT_TOKEN: undefined,
 +        OPENCLAW_SKIP_GMAIL_WATCHER: "1",
 +        OPENCLAW_SKIP_CRON: "1",
 +        OPENCLAW_SKIP_CANVAS_HOST: "1",
@@ -100,7 +102,12 @@ index 000000000..dc5bae2fa
 +        }
 +        return;
 +      }
-+      if (request.method === "POST" && request.url === "/bot" + BOT_TOKEN + "/sendMessage") {
++      const botPrefix = "/bot" + BOT_TOKEN + "/";
++      const botPath = request.url?.split("?", 1)[0];
++      const botMethod = botPath?.startsWith(botPrefix)
++        ? botPath.slice(botPrefix.length)
++        : undefined;
++      if (request.method === "POST" && botMethod === "sendMessage") {
 +        let body = "";
 +        request.setEncoding("utf8");
 +        request.on("data", (chunk: string) => {
@@ -124,7 +131,39 @@ index 000000000..dc5bae2fa
 +        });
 +        return;
 +      }
-+      response.writeHead(404).end();
++      request.resume();
++      const reply = (result: unknown) => {
++        if (!response.destroyed) {
++          response.writeHead(200, { "content-type": "application/json" });
++          response.end(JSON.stringify({ ok: true, result }));
++        }
++      };
++      switch (botMethod) {
++        case "getMe":
++          reply({
++            id: 123456,
++            is_bot: true,
++            first_name: "Fixture",
++            username: "receipt_fixture_bot",
++          });
++          return;
++        case "getUpdates":
++          // Keep the loopback poller idle rather than spinning while the Gateway is up.
++          setTimeout(() => reply([]), 250).unref();
++          return;
++        case "getMyCommands":
++          reply([]);
++          return;
++        case "deleteWebhook":
++        case "setMyCommands":
++        case "deleteMyCommands":
++        case "setChatMenuButton":
++        case "sendChatAction":
++          reply(true);
++          return;
++        default:
++          response.writeHead(404).end();
++      }
 +    });
 +    let gateway: Awaited<ReturnType<typeof startGatewayWithClient>> | undefined;
 +    const stopGateway = async () => {
