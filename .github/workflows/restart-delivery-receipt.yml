@@ -1,0 +1,61 @@
+name: PR 145117 restart delivery receipt regression
+"on":
+  push:
+    branches: [ci/pr-145117-restart-delivery-receipt]
+permissions: {}
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    steps:
+      - name: Run the restart test against the exact PR head
+        shell: bash
+        env:
+          SOURCE_SHA: 15176d2cc4e78a433c96ad029fe1b5df923da1f3
+          NODE_IMAGE: node:24.22.1-bookworm@sha256:0925478b811e8890f5508ad2a75135933310effd45492696ecf7c111c8339d02
+        run: |
+          set -euo pipefail
+          scratch=$(mktemp -d "$RUNNER_TEMP/restart-receipt.XXXXXXXX")
+          mkdir -p "$scratch/harness" "$scratch/work"
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+          unset GH_TOKEN GITHUB_TOKEN
+          git -C "$scratch/harness" init -q
+          git -C "$scratch/harness" fetch --quiet --depth=1 --no-tags https://github.com/ejadib/openclaw.git "$GITHUB_SHA"
+          git -C "$scratch/harness" show FETCH_HEAD:regression.patch > "$scratch/harness/regression.patch"
+          docker pull "$NODE_IMAGE"
+          options=(--rm --interactive --user "$(id -u):$(id -g)" --cap-drop=ALL
+            --security-opt=no-new-privileges --read-only --tmpfs /tmp:rw,nosuid,nodev,mode=1777
+            --mount "type=bind,src=$scratch/work,dst=/work"
+            -e HOME=/work/home -e COREPACK_ENABLE_DOWNLOAD_PROMPT=0 -e CI=1
+            -e OPENCLAW_STATE_DIR=/work/home/state -e OPENCLAW_CONFIG_PATH=/work/home/state/openclaw.json)
+          marker=$(cat /proc/sys/kernel/random/uuid)
+          printf '::stop-commands::%s\n' "$marker"
+          docker run "${options[@]}" -e SOURCE_SHA "$NODE_IMAGE" bash -se <<'INSTALL'
+          mkdir -p "$HOME" /work/bin /work/source
+          export PATH="/work/bin:$PATH"
+          corepack enable --install-directory /work/bin
+          cd /work/source
+          git -c init.defaultBranch=probe init -q
+          git -c core.hooksPath=/dev/null -c credential.helper= fetch --quiet --depth=1 --no-tags https://github.com/openclaw/openclaw.git "$SOURCE_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$SOURCE_SHA"
+          git -c core.hooksPath=/dev/null checkout --quiet --detach "$SOURCE_SHA"
+          pnpm install --frozen-lockfile --ignore-scripts --ignore-pnpmfile
+          INSTALL
+          docker run "${options[@]}" --network=none -e SOURCE_SHA -e NO_COLOR=1 \
+            -e OPENCLAW_E2E_VERBOSE=1 \
+            --mount "type=bind,src=$scratch/harness/regression.patch,dst=/regression.patch,readonly" \
+            "$NODE_IMAGE" bash -se <<'PROBE' | tee "$scratch/probe.log"
+          export PATH="/work/bin:$PATH"
+          cd /work/source
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git apply --check --index /regression.patch
+          git apply --index /regression.patch
+          git diff --cached --check
+          file=src/gateway/server.agent-run-terminal-delivery-restart.e2e.test.ts
+          test "$(git diff --cached --name-only)" = "$file"
+          pnpm exec oxfmt --check "$file"
+          pnpm test:e2e:gateway "$file" --maxWorkers=1 --reporter=verbose
+          PROBE
+          grep -E 'Tests[[:space:]]+1 passed' "$scratch/probe.log"
+          printf 'RESTART_DELIVERY_RECEIPT_VERIFIED %s\n' "$SOURCE_SHA"
+          printf '::%s::\n' "$marker"
